@@ -17,15 +17,20 @@ impl GpuBackend for NvidiaBackend {
     fn read(&self) -> Option<GpuInfo> {
         let device = self.nvml.device_by_index(0).ok()?;
 
-        let temp = device
-            .temperature(nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu)
-            .ok()?
-            .min(255) as u8;
+        let temp = device.temperature(nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu)
+            .ok()
+            .map(|t| t.min(255) as u8 )
+            .unwrap_or(0);
 
-        let load = device.utilization_rates().ok()?.gpu.min(255) as u8;
+        let load = device.utilization_rates()
+            .ok()
+            .map(|util| util.gpu.min(255) as u8)
+            .unwrap_or(0);
 
-        let mem_info = device.memory_info().ok()?;
-        let ram_used = mem_info.used;
+        let ram_used = device.memory_info()
+            .ok()
+            .map(|m| m.used )
+            .unwrap_or(0);
 
         Some(GpuInfo {
             temp,
