@@ -1,6 +1,6 @@
 use smart_monitor::discover_hid_device;
 use smart_monitor::libhwmon::{HttpDatasource, Monitor};
-use smart_monitor::lltech::{AmdPacketBuilder, HidTransport, MetricCollector, SmartMonitor};
+use smart_monitor::lltech::{LLTechPacketBuilder, HidTransport, MetricCollector, SmartMonitor};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -15,7 +15,7 @@ fn main_logic() -> anyhow::Result<()> {
     let http_datasource = HttpDatasource::new("http://localhost:8085/data.json");
     let lib_hw_monitor = Monitor::new(Box::new(http_datasource));
     let mut metric_collector = MetricCollector::new(lib_hw_monitor);
-    let packet_builder = AmdPacketBuilder {};
+    let packet_builder = LLTechPacketBuilder {};
 
     while RUNNING.load(Ordering::SeqCst) {
         let dev = match discover_hid_device(VID, PID) {
