@@ -91,10 +91,8 @@ impl LLTechPacketBuilder {
             0x12, 0x00, 0x00, 0x13, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00,
         ];
 
-        let gpu_ram_used_mb =
-            u16::try_from(metrics_report.gpu_ram_used / 1024 / 1024).unwrap_or(u16::MAX);
-        let ram_used_mb =
-            u16::try_from(metrics_report.ram_used_bytes / 1024 / 1024).unwrap_or(u16::MAX);
+        let gpu_ram_used_mb = Self::bytes_to_megabytes(metrics_report.gpu_ram_used);
+        let ram_used_mb = Self::bytes_to_megabytes(metrics_report.ram_used_bytes);
 
         Self::write_u16_be(&mut packet1, 3, metrics_report.cpu_temp as u16);
         Self::write_u16_be(&mut packet1, 6, metrics_report.cpu_speed_mhz);
@@ -135,7 +133,12 @@ impl LLTechPacketBuilder {
     fn write_u16_be(buffer: &mut [u8], offset: usize, value: u16) {
         buffer[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
     }
+
+    fn bytes_to_megabytes(value_bytes: u64) -> u16 {
+        u16::try_from(value_bytes / 1024 / 1024).unwrap_or(u16::MAX)
+    }
 }
+
 
 impl DisplayTransport for HidTransport {
     fn send_packet(&self, packet: &[u8]) -> Result<()> {
@@ -156,7 +159,6 @@ pub trait CpuMetricsProvider {
 }
 
 #[cfg(target_os = "linux")]
-
 #[cfg(target_os = "linux")]
 pub struct LinuxCpuMetricsProvider {
     sys: sysinfo::System,
@@ -190,7 +192,9 @@ impl CpuMetricsProvider for LinuxCpuMetricsProvider {
                     || l.contains("TCTL")
             })
             .and_then(|c| c.temperature())
-            .unwrap_or(0.0).round().clamp(0.0, 255.0) as u8;
+            .unwrap_or(0.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
 
         let load_percent = self.sys.global_cpu_usage().round().clamp(0.0, 100.0) as u8;
         let speed_mhz = self
@@ -224,7 +228,8 @@ impl SysInfoMemoryMetricsProvider {
     pub fn new() -> Self {
         Self {
             sys: sysinfo::System::new_with_specifics(
-                sysinfo::RefreshKind::default().with_memory(sysinfo::MemoryRefreshKind::everything()),
+                sysinfo::RefreshKind::default()
+                    .with_memory(sysinfo::MemoryRefreshKind::everything()),
             ),
         }
     }
