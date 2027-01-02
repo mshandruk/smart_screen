@@ -1,8 +1,7 @@
-use crate::Monitor;
 use anyhow::{Context, Result};
 use chrono::{Datelike, Timelike};
 use hidapi::{HidApi, HidDevice};
-use sysinfo::{Components, CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
+use sysinfo;
 
 pub trait DisplayTransport {
     fn send_packet(&self, packet: &[u8]) -> Result<()>;
@@ -14,13 +13,13 @@ pub struct HidTransport {
 
 pub struct MetricsReport {
     pub cpu_temp: u8,
-    pub cpu_load: u8,
+    pub cpu_load_percent: u8,
     pub cpu_speed_mhz: u16,
     pub gpu_temp: u8,
     pub gpu_load: u16,
     pub gpu_ram_used: u64,
-    pub ram_load_percent: u8,
     pub ram_used_bytes: u64,
+    pub ram_load_percent: u8,
 }
 
 pub struct SystemReport {
@@ -77,7 +76,7 @@ impl LLTechPacketBuilder {
         let mut packet1: [u8; PACKET_SIZE] = [
             0x02, 0x14, 0x01, 0x00, 0x00, // [3..4]   CPU Temp
             0x02, 0x00, 0x00, // [6..7]   CPU Clock
-            0x03, 0x00, 0x0e, // [9..10]  CPU Load %
+            0x03, 0x00, 0x00, // [9..10]  CPU Load %
             0x04, 0x00, 0x00, 0x05, 0x00, 0x00, // [15..16] GPU Temp
             0x06, 0x00, 0x00, // [18..19] GPU Clock MHz
             0x07, 0x00, 0x00, // [21..22] GPU Load %
@@ -99,7 +98,7 @@ impl LLTechPacketBuilder {
 
         Self::write_u16_be(&mut packet1, 3, metrics_report.cpu_temp as u16);
         Self::write_u16_be(&mut packet1, 6, metrics_report.cpu_speed_mhz);
-        Self::write_u16_be(&mut packet1, 9, metrics_report.cpu_load as u16);
+        Self::write_u16_be(&mut packet1, 9, metrics_report.cpu_load_percent as u16);
         Self::write_u16_be(&mut packet1, 15, metrics_report.gpu_temp as u16);
         Self::write_u16_be(&mut packet1, 21, metrics_report.gpu_load);
         Self::write_u16_be(&mut packet1, 27, gpu_ram_used_mb);
@@ -117,7 +116,7 @@ impl LLTechPacketBuilder {
             0x0c, 0x00, 0x00, // [21..22] GPU Load %
             0x0d, 0x00, 0x00, // [24..25] CPU Clock
             0x0f, 0x00, 0x00, // [27..28] RAM Load %
-            0x13, 0x00, 0x00, 0x14, 0x00, 0x00, 0x17, 0x00, 0x14, 0x19, 0x00, 0x30, 0x00, 0x00,
+            0x13, 0x00, 0x00, 0x14, 0x00, 0x00, 0x17, 0x00, 0x00, 0x19, 0x00, 0x30, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00,
         ];
 
@@ -147,79 +146,182 @@ impl DisplayTransport for HidTransport {
     }
 }
 
-pub struct MetricCollector {
-    monitor: Monitor,
-    sys: System,
-    components: Components,
+pub struct CpuMetrics {
+    pub temperature: u8,
+    pub load_percent: u8,
+    pub speed_mhz: u16,
+}
+pub trait CpuMetricsProvider {
+    fn read(&mut self) -> CpuMetrics;
 }
 
-impl MetricCollector {
-    pub fn new(monitor: Monitor) -> Self {
+#[cfg(target_os = "linux")]
+
+#[cfg(target_os = "linux")]
+pub struct LinuxCpuMetricsProvider {
+    sys: sysinfo::System,
+    components: sysinfo::Components,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxCpuMetricsProvider {
+    pub fn new() -> Self {
         Self {
-            monitor,
-            sys: System::new_with_specifics(
-                RefreshKind::default()
-                    .with_cpu(CpuRefreshKind::everything())
-                    .with_memory(MemoryRefreshKind::everything()),
+            sys: sysinfo::System::new_with_specifics(
+                sysinfo::RefreshKind::default().with_cpu(sysinfo::CpuRefreshKind::everything()),
             ),
-            components: Components::new_with_refreshed_list(),
+            components: sysinfo::Components::new_with_refreshed_list(),
         }
     }
-
-    pub fn collect(&mut self) -> MetricsReport {
+}
+#[cfg(target_os = "linux")]
+impl CpuMetricsProvider for LinuxCpuMetricsProvider {
+    fn read(&mut self) -> CpuMetrics {
         self.sys.refresh_cpu_all();
-        self.sys.refresh_memory();
-
         self.components.refresh(true);
-        self.monitor.refresh().ok();
+        let temperature = self
+            .components
+            .iter()
+            .find(|c| {
+                let l = c.label().to_uppercase();
+                l.contains("CPU")
+                    || l.contains("CORE")
+                    || l.contains("PACKAGE")
+                    || l.contains("TCTL")
+            })
+            .and_then(|c| c.temperature())
+            .unwrap_or(0.0).round().clamp(0.0, 255.0) as u8;
 
-        let mut cpu_temp = self
+        let load_percent = self.sys.global_cpu_usage().round().clamp(0.0, 100.0) as u8;
+        let speed_mhz = self
+            .sys
+            .cpus()
+            .first()
+            .map(|c| c.frequency() as u16)
+            .unwrap_or(0);
+
+        CpuMetrics {
+            temperature,
+            load_percent,
+            speed_mhz,
+        }
+    }
+}
+
+pub struct MemoryMetrics {
+    used_bytes: u64,
+    load_percent: u8,
+}
+pub trait MemoryMetricsProvider {
+    fn read(&mut self) -> MemoryMetrics;
+}
+
+pub struct SysInfoMemoryMetricsProvider {
+    sys: sysinfo::System,
+}
+
+impl SysInfoMemoryMetricsProvider {
+    pub fn new() -> Self {
+        Self {
+            sys: sysinfo::System::new_with_specifics(
+                sysinfo::RefreshKind::default().with_memory(sysinfo::MemoryRefreshKind::everything()),
+            ),
+        }
+    }
+}
+pub fn usage_percent(used: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+
+    let percent = (used as f64 / total as f64) * 100.0;
+    percent.round().clamp(0.0, 100.0) as u8
+}
+impl MemoryMetricsProvider for SysInfoMemoryMetricsProvider {
+    fn read(&mut self) -> MemoryMetrics {
+        self.sys.refresh_memory();
+        let used_bytes = self.sys.used_memory();
+        MemoryMetrics {
+            used_bytes,
+            load_percent: usage_percent(used_bytes, self.sys.total_memory()),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+use crate::Monitor;
+
+#[cfg(target_os = "windows")]
+pub struct WindowsCpuMetricsProvider {
+    monitor: Monitor,
+}
+
+#[cfg(target_os = "windows")]
+use crate::libhwmon::HttpDatasource;
+#[cfg(target_os = "windows")]
+impl WindowsCpuMetricsProvider {
+    pub fn new() -> Self {
+        Self {
+            monitor: Monitor::new(Box::new(HttpDatasource::new(
+                "http://localhost:8085/data.json",
+            ))),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl CpuMetricsProvider for WindowsCpuMetricsProvider {
+    fn read(&mut self) -> CpuMetrics {
+        let temperature = self
             .monitor
             .get_cpu_temp()
             .map(|t| t.round() as u8)
             .unwrap_or(0);
-
-        if cpu_temp == 0 {
-            cpu_temp = self
-                .components
-                .iter()
-                .find(|c| {
-                    let l = c.label().to_uppercase();
-                    l.contains("CPU")
-                        || l.contains("CORE")
-                        || l.contains("PACKAGE")
-                        || l.contains("TCTL")
-                })
-                .and_then(|c| c.temperature())
-                .unwrap_or(0.0) as u8;
+        CpuMetrics {
+            temperature,
+            load_percent: 50,
+            speed_mhz: 50,
         }
+    }
+}
 
-        let cpu_load = self.sys.global_cpu_usage() as u8;
-        // Формула для режима isDiv1024 в прошивке дисплея (4599 МГц -> 4.6 ГГц -> 4762)
-        let cpu_speed_mhz = self
-            .sys
-            .cpus()
-            .first()
-            .map(|c| {
-                let ghz = (c.frequency() as f64 / 100.0).round() / 10.0;
-                (ghz * 1024.0 + 52.0) as u16
-            })
-            .unwrap_or(0);
+pub fn default_cpu_metrics_provider() -> Box<dyn CpuMetricsProvider> {
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(LinuxCpuMetricsProvider::new())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(WindowsCpuMetricsProvider::new())
+    }
+}
 
-        let used_mem = self.sys.used_memory();
-        let total_mem = self.sys.total_memory();
-        let ram_load_percent = (used_mem * 100 / total_mem.max(1)) as u8;
+pub struct MetricCollector {
+    memory_metrics_provider: Box<dyn MemoryMetricsProvider>,
+    cpu_metrics_provider: Box<dyn CpuMetricsProvider>,
+}
+
+impl MetricCollector {
+    pub fn new(cpu_metrics_provider: Box<dyn CpuMetricsProvider>) -> Self {
+        Self {
+            cpu_metrics_provider,
+            memory_metrics_provider: Box::new(SysInfoMemoryMetricsProvider::new()),
+        }
+    }
+
+    pub fn collect(&mut self) -> MetricsReport {
+        let cpu_metrics = self.cpu_metrics_provider.read();
+        let memory_metrics = self.memory_metrics_provider.read();
         let (gpu_temp, gpu_load, gpu_ram_used) = crate::gpu::read_gpu_metric();
-
         MetricsReport {
-            cpu_temp,
-            cpu_load,
-            cpu_speed_mhz,
+            cpu_temp: cpu_metrics.temperature,
+            cpu_load_percent: cpu_metrics.load_percent,
+            cpu_speed_mhz: cpu_metrics.speed_mhz,
             gpu_temp,
             gpu_load: gpu_load as u16,
             gpu_ram_used,
-            ram_load_percent,
-            ram_used_bytes: used_mem,
+            ram_load_percent: memory_metrics.load_percent,
+            ram_used_bytes: memory_metrics.used_bytes,
         }
     }
 }
